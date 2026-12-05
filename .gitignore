@@ -21,3 +21,10 @@ basedb-data/
 
 # Local instructions for the coding assistant
 /claude.md
+
+# Property tests with ephyra (test/ephyra): build output and run artifacts.
+# Remembered failures (.ephyra/regressions) are kept.
+/test/ephyra/target/
+/test/ephyra/target2/
+/test/ephyra/.ephyra/*
+!/test/ephyra/.ephyra/regressions/

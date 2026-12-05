@@ -1,0 +1,14 @@
+[package]
+name = "basedb-ephyra"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Property-based tests of baseDB with ephyra (NOTES.md)"
+
+[dependencies]
+ephyra = "0.0.1"
+
+# STARTUP.md: debug assertions and overflow checks on, also in release.
+[profile.release]
+debug-assertions = true
+overflow-checks = true

@@ -1,0 +1,45 @@
+=== model seed=11 tests=1500 12:55:39
+test __ephyra_check_keys ... ignored, run by `ephyra check`
+test __ephyra_check_values ... ignored, run by `ephyra check`
+test behaves_like_a_sorted_map has been running for over 60 seconds
+test behaves_like_a_sorted_map ... ok
+test result: ok. 1 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 151.17s
+=== txn_model seed=11 tests=1200 12:58:14
+test __ephyra_check_keys ... ignored, run by `ephyra check`
+test __ephyra_check_ops ... ignored, run by `ephyra check`
+test __ephyra_check_values ... ignored, run by `ephyra check`
+test transactions_behave_like_a_map_with_an_overlay has been running for over 60 seconds
+test transactions_behave_like_a_map_with_an_overlay ... ok
+test result: ok. 1 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 231.71s
+=== bank seed=11 tests=500 13:02:14
+test transfers_keep_the_total_and_acknowledged_writes_survive has been running for over 60 seconds
+test transfers_keep_the_total_and_acknowledged_writes_survive ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 83.82s
+=== protocol seed=11 tests=2000 13:03:42
+test __ephyra_check_junk_lines ... ignored, run by `ephyra check`
+test __ephyra_check_literal_args ... ignored, run by `ephyra check`
+test every_line_gets_one_answer_and_the_connection_survives ... ok
+test result: ok. 1 passed; 0 failed; 2 ignored; 0 measured; 1 filtered out; finished in 40.16s
+=== model seed=22 tests=1500 13:04:27
+test __ephyra_check_keys ... ignored, run by `ephyra check`
+test __ephyra_check_values ... ignored, run by `ephyra check`
+test behaves_like_a_sorted_map has been running for over 60 seconds
+test behaves_like_a_sorted_map ... ok
+test result: ok. 1 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 122.81s
+=== txn_model seed=22 tests=1200 13:06:34
+test __ephyra_check_keys ... ignored, run by `ephyra check`
+test __ephyra_check_ops ... ignored, run by `ephyra check`
+test __ephyra_check_values ... ignored, run by `ephyra check`
+test transactions_behave_like_a_map_with_an_overlay has been running for over 60 seconds
+test transactions_behave_like_a_map_with_an_overlay ... ok
+test result: ok. 1 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 173.85s
+=== bank seed=22 tests=500 13:09:31
+test transfers_keep_the_total_and_acknowledged_writes_survive has been running for over 60 seconds
+test transfers_keep_the_total_and_acknowledged_writes_survive ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 78.90s
+=== protocol seed=22 tests=2000 13:10:50
+test __ephyra_check_junk_lines ... ignored, run by `ephyra check`
+test __ephyra_check_literal_args ... ignored, run by `ephyra check`
+test every_line_gets_one_answer_and_the_connection_survives ... ok
+test result: ok. 1 passed; 0 failed; 2 ignored; 0 measured; 1 filtered out; finished in 43.94s
+=== done 13:11:35
