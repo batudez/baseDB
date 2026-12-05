@@ -135,7 +135,7 @@ func TestServeMode(t *testing.T) {
 	var out, errOut bytes.Buffer
 	done := make(chan int, 1)
 	go func() {
-		done <- serveMode(dir, addr, engine.Options{NoSync: true}, server.Options{Dir: dir}, &out, &errOut, stop)
+		done <- serveMode(dir, addr, engine.Options{NoSync: true}, server.Options{Dir: dir}, nil, &out, &errOut, stop)
 	}()
 	var err error
 	for i := 0; i < 200; i++ { // wait until it listens

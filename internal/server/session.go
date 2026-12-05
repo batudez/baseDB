@@ -46,6 +46,9 @@ var commandList = []*Command{
 	{Name: "verify", Args: "", Help: "check the B+ tree and free list for consistency", min: 0, max: 0, run: (*Session).verify},
 	{Name: "checkpoint", Args: "", Help: "write all pages to the data file and truncate the log", min: 0, max: 0, run: (*Session).checkpoint},
 	{Name: "ping", Args: "", Help: "check that the server answers", min: 0, max: 0, run: func(*Session, []string) protocol.Response { return protocol.OK("PONG") }},
+	{Name: "addnode", Args: "<id> <raft-addr>", Help: "cluster, on the leader: add a node (started with -raft-join)", min: 2, max: 2, run: (*Session).addnode},
+	{Name: "removenode", Args: "<id>", Help: "cluster, on the leader: remove a node", min: 1, max: 1, run: (*Session).removenode},
+	{Name: "snapshot", Args: "", Help: "cluster: snapshot this node now and shorten its raft log", min: 0, max: 0, run: (*Session).snapshot},
 }
 
 var commands = map[string]*Command{}
@@ -136,6 +139,12 @@ func (s *Session) fail(err error) protocol.Response {
 		return protocol.Err(protocol.CodeTooLarge, "value is too long (limit %d bytes)", page.MaxValueSize)
 	case errors.Is(err, engine.ErrTxTooLarge):
 		return protocol.Err(protocol.CodeTooLarge, "%v", err)
+	case errors.Is(err, engine.ErrReadOnly):
+		return protocol.Err(protocol.CodeReadOnly, "%v", err)
+	case errors.Is(err, engine.ErrNotReplicated), errors.Is(err, engine.ErrStaleChange):
+		return protocol.Err(protocol.CodeUnavail, "%v", err)
+	case errors.Is(err, engine.ErrNotClustered):
+		return protocol.Err(protocol.CodeUsage, "%v", err)
 	}
 	return protocol.Err(protocol.CodeInternal, "%v", err)
 }
@@ -292,6 +301,27 @@ func (s *Session) verify([]string) protocol.Response {
 		Plural(st.Tree.Keys, "key"), Plural(st.Tree.Leaves+st.Tree.Internals, "page"), st.Tree.FreePages))
 }
 
+func (s *Session) addnode(args []string) protocol.Response {
+	if err := s.db.AddNode(args[0], args[1]); err != nil {
+		return s.fail(err)
+	}
+	return protocol.OK("added " + args[0])
+}
+
+func (s *Session) removenode(args []string) protocol.Response {
+	if err := s.db.RemoveNode(args[0]); err != nil {
+		return s.fail(err)
+	}
+	return protocol.OK("removed " + args[0])
+}
+
+func (s *Session) snapshot([]string) protocol.Response {
+	if err := s.db.TakeSnapshot(); err != nil {
+		return s.fail(err)
+	}
+	return protocol.OK("snapshot taken")
+}
+
 func (s *Session) checkpoint([]string) protocol.Response {
 	before, err := s.db.Stats()
 	if err != nil {
@@ -342,6 +372,7 @@ func StatsRows(st engine.Stats, dir string) [][2]string {
 	row("commits", "%d commits in %d fsyncs (%.1f per fsync, %s)", c.Commits, c.Batches, perFsync, mode)
 	row("limits", "key ≤ %d bytes, value ≤ %d bytes, ≤ %d keys written per transaction",
 		page.MaxKeySize, page.MaxValueSize, engine.MaxTxnWrites)
+	rows = append(rows, st.Replication...) // nil without replication
 	return rows
 }
 

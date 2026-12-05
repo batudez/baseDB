@@ -58,8 +58,8 @@ type treeStats struct {
 func (t *Tree) verify() (treeStats, error) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	if t.broken != nil {
-		return treeStats{}, t.broken
+	if err := t.brokenErr(); err != nil {
+		return treeStats{}, err
 	}
 	meta := t.meta.Meta()
 	if meta.RootPageID != t.root {

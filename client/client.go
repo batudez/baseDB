@@ -28,12 +28,14 @@ import (
 
 // Errors returned by the server, to test with errors.Is.
 var (
-	ErrDeadlock = &protocol.Error{Code: protocol.CodeDeadlock} // transaction rolled back: retry it
-	ErrTxFailed = &protocol.Error{Code: protocol.CodeTxFailed} // commit failed, nothing applied
-	ErrTooLarge = &protocol.Error{Code: protocol.CodeTooLarge}
-	ErrNoTx     = &protocol.Error{Code: protocol.CodeNoTx}
-	ErrBusy     = &protocol.Error{Code: protocol.CodeBusy} // server has too many connections
-	ErrClosed   = &protocol.Error{Code: protocol.CodeClosed}
+	ErrDeadlock    = &protocol.Error{Code: protocol.CodeDeadlock} // transaction rolled back: retry it
+	ErrTxFailed    = &protocol.Error{Code: protocol.CodeTxFailed} // commit failed, nothing applied
+	ErrTooLarge    = &protocol.Error{Code: protocol.CodeTooLarge}
+	ErrNoTx        = &protocol.Error{Code: protocol.CodeNoTx}
+	ErrBusy        = &protocol.Error{Code: protocol.CodeBusy} // server has too many connections
+	ErrClosed      = &protocol.Error{Code: protocol.CodeClosed}
+	ErrReadOnly    = &protocol.Error{Code: protocol.CodeReadOnly} // a replica that is not the leader: write to the leader
+	ErrUnavailable = &protocol.Error{Code: protocol.CodeUnavail}  // the cluster could not commit the write: retry later
 )
 
 // KV is one key/value pair of a scan.

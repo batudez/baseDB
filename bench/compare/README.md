@@ -58,7 +58,7 @@ go run . -h                                 # all flags
 line and the exact version of every store) and `bench/compareN.csv` (every single run), with
 N the next free number. `-results=` (empty) turns saving off, for experiments.
 
-This is a separate Go module (its own `go.mod`), so baseDB itself still has no dependencies,
+This is a separate Go module (its own `go.mod`), so baseDB itself does not depend on the engines it is compared with,
 and `go test ./...` in the project root does not build it.
 
 ## Workloads

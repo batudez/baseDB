@@ -17,7 +17,10 @@ shows up in the code.
 | 7 | Transactions: strict two-phase locking | ✔ implemented |
 | 8 | TCP server, client, group commit, benchmark | ✔ implemented |
 | 9 | Comparison with other engines (bbolt, Pebble; then SQLite, RocksDB, redb, WiredTiger) | ✔ measured |
-| 10+ | *(plan: replication)* | — |
+| 10 | Reads during commits: tree latch released before the fsync | ✔ implemented |
+| 11 | Replication, phase 1: Raft (hashicorp/raft) carries the WAL | ✔ implemented |
+| 12 | Replication, phase 2: snapshots, log truncation, catch-up, joining nodes | ✔ implemented |
+| 13+ | *(open: see §12.5)* | — |
 
 ---
 
@@ -461,6 +464,10 @@ One `sync.RWMutex` for the whole tree: many readers (Get, Scan batches, Verify) 
 reads) so the pool's `FlushPage` always sees consistent pages.
 `TestConcurrentReadersAndWriters` runs under `-race`. Latch crabbing is out of scope.
 
+> **Week 10 note:** the writer now holds the tree latch only while it changes pages, not
+> while it waits for its fsync; the pages it changed stay latched until the fsync is done
+> (§10).
+
 > **Week 7 note:** this tree lock is a *latch*: it protects the tree's pages for the moment
 > one operation runs. *Locks* that protect keys for the length of a user transaction are a
 > separate layer above it (`lockmgr`, §7). Since week 7, `Apply` runs a whole batch of puts
@@ -611,8 +618,8 @@ COMMIT(txn)
 | `Fetch(id)` | pin + write latch until the end. Saves a **before-image** (4 KiB copy) |
 | `Create(type)` | new page. Its before-image is "all zeros", and it is logged as an init record |
 | `MarkDirty(p)` | p changed. Only marked pages are diffed |
-| `UpdateMeta(fn)` | meta change. Logged now, applied to the pager after the commit is durable |
-| `Commit()` | see below |
+| `UpdateMeta(fn)` | meta change. Logged now, applied to the pager after the commit is durable (since week 10: at `Prepare`, §10) |
+| `Commit()` | see below; since week 10 it is `Prepare()` + `Finish()` (§10) |
 | `Abort()` | copy the before-images back, release. Nothing is logged |
 
 **Commit order** (this order is what makes a crash safe at every point):
@@ -625,6 +632,10 @@ COMMIT(txn)
 5. apply the meta change to the pager (in memory)
 6. release latches and pins     → pages may now be evicted and written to the data file
 ```
+
+> **Week 10:** steps 5 and 6 changed order in memory only: the meta change is applied and the
+> pages that were only read are released before step 4, the changed pages after it (§10). What
+> reaches the disk, and when, is unchanged, so the crash analysis below still holds.
 
 | Crash during… | What survives | Why it is safe |
 |---|---|---|
@@ -1597,7 +1608,7 @@ all of them, `TestGroupCommitSharesFsyncs` finds acknowledged keys missing, and
 **Goal:** put baseDB next to two production embedded stores, on the same machine and the
 same workloads, and explain every difference from the design.
 
-**Code:** `bench/compare/` (its own Go module, so baseDB keeps zero dependencies; method and
+**Code:** `bench/compare/` (its own Go module, so baseDB does not depend on the engines it is compared with; method and
 fairness rules in `bench/compare/README.md`). Results: `bench/compare1.txt`–`compare2.txt` (tables),
 `bench/compare1.csv`–`compare2.csv` (every run); from §9.7 on, `compare3`.
 
@@ -1695,10 +1706,9 @@ differences come from the fix and which are noise.
    where batches are small.
 3. **Cheaper scans:** return slices into the pinned page for a whole leaf at a time instead of
    copying and re-searching per batch.
-4. **Readers wait for fsyncs:** the tree latch is held through the commit's fsync, so one
-   writer cuts concurrent point reads from about 836,000/s to 4,600/s. Latch crabbing would
-   fix it (measured with a temporary probe; not part of these benchmarks, which read with one
-   thread and no writers).
+4. ~~**Readers wait for fsyncs.**~~ *Solved in week 10* without latch crabbing: the tree latch
+   is released before the fsync (§10). One writer used to cut concurrent reads to about 1%;
+   now reads run at full speed while it commits.
 
 ### 9.6 Rerun after the checkpoint storm fix: what changed, and why
 
@@ -1827,3 +1837,274 @@ Windows I/O code; the patched build ran every workload without an error.
 2. **Log operations instead of page diffs** for leaf changes (logical redo, like WiredTiger):
    much less log per random insert. Recovery would then have to re-run operations on the
    tree, which is a bigger change to the recovery design (Weeks 3–4).
+
+---
+
+## Week 10 — Reads during commits: the tree latch no longer covers the fsync
+
+**Problem (§9.5 item 4).** `Tree.mutate` held the exclusive tree latch for the whole commit,
+including the fsync (about 1 ms). Every reader waited for every fsync, even for a key far from
+the one being written: with one writer committing, four readers fell from about 540,000 to
+5,000 reads/s (1%).
+
+### 10.1 The decision: release the latch before the fsync, not latch crabbing
+
+Two ways were considered:
+
+| | Latch crabbing (rejected for now) | Release before the fsync (chosen) |
+|---|---|---|
+| Idea | readers and writers latch page by page, top-down; no tree-wide latch | keep the tree latch, but only for the CPU work; the fsync runs outside it |
+| Gain here | readers run during the fsync **and** during the writer's page changes (microseconds); several writers in the tree at once | readers run during the fsync |
+| Why the extra gain is small | group commit already sends every write through one leader, so writers stay serialized anyway; the page changes take microseconds against a millisecond of fsync | |
+| Hard parts | a batch keeps earlier leaves latched while it descends again from the root (a reader holding the root waits for that leaf: deadlock without restarts); freeing an empty leaf finds its *left* neighbor by going up and sideways (delete.go), which breaks top-down latch order; root changes need a latched root guard | none of these: the latch order is unchanged |
+| Risk | high | low |
+
+So the problem is solved where it is: **the latch covered the disk wait**. Latch crabbing stays
+a possible later step; it is not what baseDB does, and is not called that here.
+
+### 10.2 The new commit order
+
+`mtr.Commit` is split into `Prepare` and `Finish`, and `Tree.mutate` releases the tree latch
+between them:
+
+```
+exclusive tree latch
+  1. fn: change pages (each one write-latched by the mini-transaction)
+  2. Prepare: build records, log.Append, stamp pageLSNs,
+              apply the meta change in memory,
+              release the pages that were only read
+  3. publish the new root (t.root)
+release the tree latch                       ← readers and the next writer may run from here
+  4. Finish: log.FlushUntil(COMMIT)  (fsync)  ← durable here, as before
+             release the changed pages        ← readers that need them continue
+```
+
+**Why each rule holds:**
+
+| Rule | How it is kept | Test that breaks if it isn't |
+|---|---|---|
+| Nothing is visible before it is durable | changed pages stay write-latched until after the fsync | `TestPrepareKeepsOnlyChangedPages` (mtr) |
+| A reader never sees the tree's shape change under it | pages change only under the exclusive latch; a reader holds the shared latch for its whole operation | `TestReadersDuringStructureChanges` (engine) |
+| A new reader finds the new root | `t.root` is published before the latch is released (a new root page is latched until the fsync) | `TestReadersDuringStructureChanges`: with the root published after the fsync, a reader found a freed page |
+| The next writer does not reuse a page this one allocated | the meta change (free list head) is applied at `Prepare`, not after the fsync | `TestNextMtrAllocatesAfterPrepare` (mtr) |
+| What reaches the disk, and when, is unchanged | dirty pages stay pinned until after the fsync, so they cannot be evicted early; the meta reaches the disk only at a checkpoint, which cannot run during a commit (the DB lock) | the existing crash matrix and kill tests |
+
+Each of the last column's tests was checked by breaking that rule on purpose: all three fail.
+
+**No new deadlock.** A writer waiting for its fsync holds page latches but waits for nothing
+else. A failed fsync must mark the tree broken without taking the tree latch (the next writer
+may hold it, waiting for this writer's pages), so `broken` now has its own small mutex.
+
+**Lock order, as before:** DB lock → tree latch → page latch → pool mutex. A writer in step 4
+holds page latches without the tree latch, and takes only the log mutex and the pool mutex.
+
+### 10.3 Measured
+
+`TestReadsDuringCommits` (engine): 10,000 keys, 4 readers on random keys, one writer updating
+random keys with a real fsync, 2 s each. The same test against the old code (same machine, same
+session):
+
+| | reads/s, no writer | reads/s while 1 writer commits | writes/s |
+|---|---|---|---|
+| before (latch held through the fsync) | 534,000–619,000 | **~5,000 (1%)** | 1,040–1,180 |
+| after (latch released before the fsync) | 384,000–535,000 | **539,000–557,000 (~100%)** | 1,100–1,120 |
+
+About **100× more reads while a writer commits**, and the same write rate. The test fails if
+reads drop below 25% of the no-writer rate, so it guards the result. Single-threaded workloads
+(the `bench/compare` runs) do not change: they read with no writer running.
+
+**A measurement trap, found on the way.** The first version of the test read keys in order
+(`i += 7`) while the writer also moved forward (`i*31`): it showed only 7%. A block profile showed
+the readers waiting on page latches once per commit each: a **convoy**. A reader released from
+the writer's leaf ran ahead, reached the leaf the writer had latched next, and waited again. With
+readers and the writer on separate key ranges reads stayed at 648,000/s, and with random keys at
+full speed. Real workloads do not move in lockstep with the writer, so the test now uses random
+keys, and says why.
+
+### 10.4 Known limitations
+
+1. **A reader that needs a page being committed waits for that commit's fsync.** That is the
+   price of never showing undurable data (the alternative, early lock release, would show it).
+2. **Writers are still serialized**, by group commit and by the tree latch during their page
+   changes. Several writers inside the tree at once would need latch crabbing (§10.1).
+
+---
+
+## Week 11 — Replication, phase 1: Raft carries the WAL
+
+**Goal:** several nodes hold the same data; writes survive the loss of a node; followers serve
+reads. Code: `internal/repl` (Raft), `internal/engine/replication.go`, `wal/change.go`, and
+`Change`/`Redo` in `mtr`, `BuildChange`/`ApplyRecords` in `btree`.
+
+### 11.1 Decisions
+
+| Decision | Why |
+|---|---|
+| **Raft (hashicorp/raft), not asynchronous log shipping** | Async shipping lets the primary acknowledge a write that no replica has yet; with Raft a write is acknowledged once a **majority** has it, and a new leader is elected automatically. Writing Raft ourselves (elections, terms, log repair) would take months; hashicorp/raft is the library behind Consul and Nomad. |
+| **Replicate physical page records** | The WAL already describes every change as bytes of pages (§3), and redo already applies them. Nodes stay page-for-page identical, which gives the strongest possible test (§11.4). |
+| **A node changes its pages only by applying committed entries** | Raft's rule. If the leader changed its pages first and crashed before the commit, its data would hold a write the cluster never committed. |
+| **raft-boltdb for Raft's log, our WAL for our pages** | Raft needs a durable log and term/vote store; BoltDB is the standard one. Each node keeps its own WAL, checkpoints and crash recovery unchanged. |
+| **Dependencies in the main module** (raft v1.7.3, raft-boltdb/v2 v2.4.1, hclog, msgpack, bbolt) | The first ones of the main module (decided with the user). Versions chosen to work with Go 1.23. |
+
+### 11.2 The commit path
+
+```
+leader, group commit leader:
+  1. BuildChange(batch, base = LastAppliedIndex)   under the tree latch:
+       run the batch in a mini-transaction, collect its PAGE/META records,
+       restore every page (mtr.Change): nothing logged, nothing changed
+  2. raft.Apply(change)          replicated; committed when a majority has it in its raft log
+every node, in log order (raft's FSM):
+  3. ApplyReplicated(index, change)
+       index ≤ LastAppliedIndex  → already applied (raft re-sends its log after a restart): skip
+       base ≠ LastAppliedIndex   → built on another state: skip (ErrStaleChange), on every node alike
+       otherwise                 → the records applied in a local mini-transaction (mtr.Redo),
+                                   logged in this node's WAL with META.LastAppliedIndex = index
+leader:
+  4. raft.Apply returns once step 3 is done on the leader; the transactions' commits return
+```
+
+- **Group commit still pays off:** one Raft entry carries a whole batch of transactions. In
+  `TestReplicasAreIdentical`, 2,400 commits from 8 writers went through 600 entries.
+- **2PL is unchanged on the leader:** a transaction holds its key locks until step 4, so
+  serializability holds as before.
+- **One change at a time:** a change is byte ranges of the pages as they were when it was built,
+  so the next one is built only after it is applied (`replMu`).
+- **A new leader first applies what it inherited:** `BeginWrite` calls `raft.Barrier` if entries
+  of the previous term are not applied yet, so its first change is built on the latest state.
+
+### 11.3 Why it is safe
+
+| Rule | How | Test, and what breaking it does |
+|---|---|---|
+| A stale change never corrupts a node | the change carries its base; it applies only on exactly that state | `TestApplyReplicatedRules`: without the check, a stale change is applied |
+| An entry is never applied twice | `LastAppliedIndex` is in the META record of the same WAL transaction as the pages, so it is durable exactly when they are | `TestApplyReplicatedRules`, `TestAppliedIndexSurvivesACrash` (a real crash), `TestRestartAppliesNothingTwice` |
+| A node that misses an entry cannot drift silently | every later change fails its base check there, so the node stops advancing (and stats shows how far behind it is) | breaking it on purpose (followers dropping every 40th entry): the followers stopped at entry 39 and `TestReplicasAreIdentical` failed |
+| A node that cannot apply a committed entry stops taking writes | the FSM records the failure; `Writable` refuses, stats shows `FAILED` | |
+
+New pages: the leader's change names the IDs it allocated; a node applying it allocates the same
+IDs in the same order (its allocation state is the same, as its base proves) and checks that
+the page count matches.
+
+### 11.4 Tests
+
+| Test | Checks |
+|---|---|
+| `TestReplicasAreIdentical` (repl) | 3 nodes, 8 concurrent writers, puts with small and large values, deletes; every node has the same keys, `Verify` passes, and the **data files are identical page for page** except each page's LSN and checksum (each node numbers its own WAL) |
+| `TestFollowersRefuseWrites` (repl) | reads work on a follower; `Put` and a transaction's `Delete` fail at once with `ErrReadOnly` |
+| `TestLeaderFailover` (repl) | the leader stops; a new one is elected and takes writes; the old one comes back as a follower, catches up from the log, and is identical |
+| `TestRestartAppliesNothingTwice` (repl) | a follower restarts: same `LastAppliedIndex`, nothing applied twice, identical after more writes |
+| `TestApplyReplicatedRules`, `TestAppliedIndexSurvivesACrash` (engine) | the three cases of `ApplyReplicated`; the applied index after a crash |
+| `TestClusterOverTCP` (cmd/basedb) | three servers with Raft over real TCP, used through the client library: writes to the leader, reads and `ERR READONLY` on followers, the stats rows, identical data files |
+
+The repl tests run three nodes in one process with Raft's in-memory transport (fast and
+deterministic); `TestClusterOverTCP` covers the TCP transport and the command-line flags.
+
+### 11.5 Known limitations (phase 2 and later)
+
+1. ~~**No snapshots.**~~ *Solved in week 12* (§12): snapshots bound Raft's log, and a node
+   that was down gets a snapshot when the entries it needs are gone.
+2. ~~**Static membership.**~~ *Solved in week 12* (§12): `addnode`/`removenode`, and new nodes
+   start with `-raft-join`. The first nodes still bootstrap from the same `-raft-peers`.
+3. **Reads on followers can be stale** (they are read committed on that node, a few milliseconds
+   behind the leader). A transaction on a follower does not lock against replicated writes.
+4. **Unknown outcome on a leader change:** if leadership is lost while a change waits,
+   the client gets `ERR UNAVAILABLE`, but the change may still be committed by the new leader.
+5. **Every node needs at least the leader's buffer pool**, since it applies the same batches.
+6. **Commits cost more:** a Raft round trip plus raft-boltdb's fsync on a majority, on top of each
+   node's own WAL fsync. Group commit amortizes this over the transactions of a batch.
+
+---
+
+## Week 12 — Replication, phase 2: snapshots, catch-up, joining nodes
+
+**Goal:** Raft's log stays bounded; a node that was down for long, or a brand-new node, gets
+the data without replaying the whole history. Code: `internal/engine/snapshot.go`,
+`internal/pager/files.go`, `wal.WriteFreshLog`, and the FSM's `Snapshot`/`Restore` in
+`internal/repl`.
+
+### 12.1 Snapshots
+
+A snapshot is **a copy of `data.db` right after a checkpoint** (`DB.WriteSnapshot`): every page,
+and the meta page with `LastAppliedIndex`, the replicated entry it contains.
+
+- Raft takes one when its log has `SnapshotThreshold` entries since the last one (default
+  8,192; checked every 30 s), or on the `snapshot` command. It then drops its log up to the
+  snapshot, keeping the last `TrailingLogs` entries (default 10,240) for followers that are a
+  little behind.
+- Raft calls `Snapshot` between two `Apply` calls, so the copy is exactly the state after the
+  entries applied so far. The DB is locked exclusively for the checkpoint and the copy;
+  `Persist` streams the copy afterwards, while raft goes on applying.
+- Every node snapshots on its own, from its own database.
+
+### 12.2 Restore, crash-safe
+
+A follower whose next entry the leader no longer has gets the leader's snapshot, and so does a new
+node. `DB.Restore` replaces the files of a running database:
+
+```
+1. write restore.db: the snapshot, every page checked, every page's LSN set to 0
+2. write restore.log: a fresh log (first LSN 24, as a new log) holding only the new meta
+3. write the RESTORE marker                          ← point of no return
+4. rename restore.db → data.db, restore.log → wal.log, remove the marker
+5. reopen the files in place (readers wait; an iterator that spans it gets ErrRestored)
+```
+
+`Open` runs step 4 whenever it finds the marker (`finishRestore`). So a crash after step 3
+finishes the restore at the next start, and a crash before it keeps the old files and deletes the
+staged ones. Each rename happens once, so finishing again after a second crash is safe.
+
+**Why the page LSNs are reset.** The snapshot's pages carry the LSNs of the node that took it,
+which can be far higher than this node's. Redo applies a record only if its LSN is above the
+page's (§4.3), so after a crash this node's own later records would be skipped and its writes
+lost. With page LSNs at 0 and the new log starting at 24:
+- every later record applies;
+- the first change to each page is logged as a full image (page LSN < log start), so torn pages
+  stay repairable (§5.2).
+
+Breaking this on purpose makes `TestWritesAfterRestoreSurviveACrash` lose a write after a crash.
+
+**A node that stopped during a restore.** With `NoSnapshotRestoreOnStart`, raft trusts that the
+database already holds its newest snapshot when it starts, and only replays the entries after it.
+That matches our durable database, except if raft had saved a received snapshot but the node
+stopped before the restore finished. So `Start` compares the newest local snapshot's
+`LastAppliedIndex` with the database's, and restores the snapshot first if the database is behind
+(`restoreIfBehind`).
+
+### 12.3 Joining and leaving
+
+- A new node starts empty with `-raft-join` (no bootstrap; it waits).
+- `addnode <id> <raft-addr>` on the leader makes it a voter: raft sends it the snapshot and the
+  entries after it, like a follower that was far behind.
+- `removenode <id>` takes a node out.
+- `stats` lists the members from raft's configuration, not from `-raft-peers`.
+
+### 12.4 Tests
+
+| Test | Checks |
+|---|---|
+| `TestSnapshotRoundTrip` (engine) | data and `LastAppliedIndex` carried over; the restored DB takes writes and reopens cleanly; nothing staged left behind |
+| `TestWritesAfterRestoreSurviveACrash` (engine) | the LSN reset: writes after a restore survive a crash (fails without it) |
+| `TestRestoreFinishesAfterACrash`, `TestRestoreCrashBeforeTheMarker` (engine) | a crash after the marker finishes the restore; before it, the old data stays |
+| `TestDamagedSnapshotIsRefused`, `TestIteratorAcrossARestore` (engine) | one flipped byte → refused, nothing replaced; an iterator across a restore gets `ErrRestored` |
+| `TestSnapshotsShortenTheLog` (repl) | every node snapshots and drops old entries; a restart after a snapshot; identical pages |
+| `TestLaggingFollowerGetsASnapshot` (repl) | a follower down while the leader drops the entries it needs comes back through the snapshot; identical pages (fails if the FSM ignores the snapshot) |
+| `TestNewNodeJoins` (repl) | a fourth node joins, catches up, takes part in commits, is removed |
+| `TestClusterOverTCP` (cmd/basedb) | also: a node started like `-raft-join` added with the `addnode` command over TCP, identical data file |
+
+Each of the three central rules was broken on purpose, and its test failed:
+- without the LSN reset, a write was lost after a crash;
+- without `finishRestore` in `Open`, the database was left at the old state;
+- with an FSM that ignores snapshots, the follower stayed at entry 63 while the others were at 610.
+
+### 12.5 Known limitations
+
+1. **A snapshot is a full copy.** It costs one checkpoint plus copying `data.db`, under the
+   exclusive DB lock. Fine at this project's sizes; a large database would need incremental or
+   copy-on-write snapshots.
+2. **Reads on followers can be stale**, and a transaction on a follower does not lock against
+   replicated writes (§11.5).
+3. **`restoreIfBehind` has no automated test**: it needs a crash between raft saving a snapshot
+   and the restore. The restore itself is crash-safe (§12.2).
+4. **Membership changes one node at a time**, with no non-voter learner stage: a new node counts
+   toward the majority as soon as it is added, while it is still catching up.

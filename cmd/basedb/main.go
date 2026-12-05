@@ -10,6 +10,12 @@
 //
 //	basedb -dir ./mydb -serve 127.0.0.1:7070
 //
+// A replicated cluster (Raft; every node is a server, followers are
+// read-only; docs/ARCHITECTURE.md, week 11), here node n1 of three:
+//
+//	basedb -dir ./n1 -serve 127.0.0.1:7071 -raft-id n1 -raft-addr 127.0.0.1:8071 \
+//	       -raft-peers n1=127.0.0.1:8071,n2=127.0.0.1:8072,n3=127.0.0.1:8073
+//
 // Client (the same prompt and commands, talking to a server):
 //
 //	basedb -connect 127.0.0.1:7070
@@ -27,6 +33,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -34,6 +41,7 @@ import (
 	"baseDB/client"
 	"baseDB/internal/engine"
 	"baseDB/internal/protocol"
+	cluster "baseDB/internal/repl" // (repl is the name of the prompt loop here)
 	"baseDB/internal/server"
 )
 
@@ -61,11 +69,17 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer, terminal bool
 	maxConns := fs.Int("max-conns", server.DefaultMaxConns, "server: clients served at once")
 	idle := fs.Duration("idle-timeout", server.DefaultIdleTimeout, "server: disconnect clients idle this long (their open transaction is rolled back)")
 	groupCommit := fs.Bool("group-commit", true, "share one fsync between concurrent commits")
+	raftID := fs.String("raft-id", "", "server: this node's ID in a replicated cluster (with -raft-addr and -raft-peers)")
+	raftAddr := fs.String("raft-addr", "", "server: this node's raft address, host:port")
+	raftPeers := fs.String("raft-peers", "", "server: every node of the cluster, id=host:port,... (the same list on every node)")
+	raftJoin := fs.Bool("raft-join", false, "server: start as a new, empty node and wait for the leader to add it (addnode); -raft-peers is not needed")
 	fs.Usage = func() {
 		fmt.Fprintf(stderr, `usage:
   basedb [flags]                              interactive prompt on -dir
   basedb [flags] <command> [args]             run one command
   basedb -dir <dir> -serve <host:port>        run as a server
+  basedb -dir <dir> -serve <host:port> -raft-id <id> -raft-addr <host:port> -raft-peers <id=host:port,...>
+                                              run as one node of a replicated cluster
   basedb -connect <host:port> [command]       talk to a server
 
 flags:
@@ -92,10 +106,32 @@ flags:
 			fmt.Fprintln(stderr, "basedb: -serve takes no command")
 			return 2
 		}
+		var rc *cluster.Config
+		if *raftID != "" || *raftAddr != "" || *raftPeers != "" || *raftJoin {
+			var peers map[string]string
+			var err error
+			if *raftJoin && *raftPeers == "" {
+				peers = map[string]string{*raftID: *raftAddr}
+			} else {
+				peers, err = cluster.ParsePeers(*raftPeers)
+			}
+			if err != nil || *raftID == "" || *raftAddr == "" {
+				fmt.Fprintln(stderr, "basedb: a cluster node needs -raft-id and -raft-addr, and -raft-peers unless it joins (-raft-join)")
+				if err != nil {
+					fmt.Fprintf(stderr, "basedb: %v\n", err)
+				}
+				return 2
+			}
+			rc = &cluster.Config{ID: *raftID, Addr: *raftAddr, Peers: peers, Join: *raftJoin}
+		}
 		sigs := make(chan os.Signal, 1)
 		signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
 		defer signal.Stop(sigs)
-		return serveMode(*dir, *serve, opts, server.Options{MaxConns: *maxConns, IdleTimeout: *idle, Dir: *dir}, stdout, stderr, sigs)
+		return serveMode(*dir, *serve, opts, server.Options{MaxConns: *maxConns, IdleTimeout: *idle, Dir: *dir}, rc, stdout, stderr, sigs)
+	}
+	if *raftID != "" || *raftAddr != "" || *raftPeers != "" || *raftJoin {
+		fmt.Fprintln(stderr, "basedb: -raft-id, -raft-addr, -raft-peers and -raft-join need -serve")
+		return 2
 	}
 
 	var b backend
@@ -155,15 +191,28 @@ flags:
 
 // serveMode runs the server until a signal arrives on stop, then shuts
 // down: no new clients, every client disconnected (their open transactions
-// rolled back), then the database closed cleanly.
-func serveMode(dir, addr string, opts engine.Options, sopts server.Options, stdout, stderr io.Writer, stop <-chan os.Signal) int {
+// rolled back), then the database closed cleanly. With rc, the database is
+// one node of a replicated cluster (raft's files in <dir>/raft).
+func serveMode(dir, addr string, opts engine.Options, sopts server.Options, rc *cluster.Config, stdout, stderr io.Writer, stop <-chan os.Signal) int {
 	db, err := engine.Open(dir, opts)
 	if err != nil {
 		fmt.Fprintf(stderr, "basedb: %s\n", friendly(err, dir))
 		return 1
 	}
+	var node *cluster.Node
+	if rc != nil {
+		rc.Dir = filepath.Join(dir, "raft")
+		if node, err = cluster.Start(db, *rc); err != nil {
+			db.Close()
+			fmt.Fprintf(stderr, "basedb: %v\n", err)
+			return 1
+		}
+	}
 	srv := server.New(db, sopts)
 	if err := srv.Listen(addr); err != nil {
+		if node != nil {
+			node.Shutdown()
+		}
 		db.Close()
 		fmt.Fprintf(stderr, "basedb: %v\n", err)
 		return 1
@@ -172,10 +221,18 @@ func serveMode(dir, addr string, opts engine.Options, sopts server.Options, stdo
 		time.Sleep(time.Millisecond)
 	}
 	fmt.Fprintf(stdout, "baseDB server: database in %s, listening on %s (Ctrl+C to stop)\n", dir, srv.Addr())
+	if rc != nil {
+		fmt.Fprintf(stdout, "cluster node %s, raft on %s, %d nodes; followers are read-only\n", rc.ID, rc.Addr, len(rc.Peers))
+	}
 
 	<-stop
 	fmt.Fprintln(stdout, "shutting down: disconnecting clients, closing the database...")
 	srv.Close()
+	if node != nil {
+		if err := node.Shutdown(); err != nil {
+			fmt.Fprintf(stderr, "error while leaving the cluster: %v\n", err)
+		}
+	}
 	if err := db.Close(); err != nil {
 		fmt.Fprintf(stderr, "error while closing: %v\n", err)
 		return 1

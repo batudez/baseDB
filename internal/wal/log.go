@@ -321,6 +321,41 @@ func (l *Log) DurableLSN() page.LSN {
 // The replacement is atomic (pager.ReplaceLogFile): a crash leaves either
 // the old log (recovery then redoes changes that are already on disk, which
 // is harmless) or the new one.
+// metaOnlyLog returns the contents of a log file that starts at LSN start
+// and holds one transaction (txn): BEGIN, META(meta), COMMIT; and the LSN
+// after it.
+func metaOnlyLog(start page.LSN, txn uint64, meta page.Meta) ([]byte, page.LSN, error) {
+	recs := []*Record{
+		{Type: TypeBegin, TxnID: txn},
+		{Type: TypeMeta, TxnID: txn, Meta: meta},
+		{Type: TypeCommit, TxnID: txn},
+	}
+	body := encodeHeader(start)
+	lsn := start
+	for _, r := range recs {
+		r.LSN = lsn
+		before := len(body)
+		var err error
+		if body, err = r.appendTo(body); err != nil {
+			return nil, 0, err
+		}
+		lsn += page.LSN(len(body) - before)
+	}
+	return body, lsn, nil
+}
+
+// WriteFreshLog creates a log file at path (atomically, durably) that
+// starts at the first valid LSN (the file header's size, as in a new log)
+// and holds only meta: what a restored database starts with (week 12). It
+// is not opened.
+func WriteFreshLog(path string, meta page.Meta) error {
+	content, _, err := metaOnlyLog(fileHeaderSize, 1, meta)
+	if err != nil {
+		return err
+	}
+	return pager.ReplaceLogFile(path, content)
+}
+
 func (l *Log) Reset(meta page.Meta) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -330,27 +365,15 @@ func (l *Log) Reset(meta page.Meta) error {
 
 	start := l.bufLSN
 	txn := l.nextTxn
-	recs := []*Record{
-		{Type: TypeBegin, TxnID: txn},
-		{Type: TypeMeta, TxnID: txn, Meta: meta},
-		{Type: TypeCommit, TxnID: txn},
-	}
-	var body []byte
-	lsn := start
-	for _, r := range recs {
-		r.LSN = lsn
-		before := len(body)
-		var err error
-		if body, err = r.appendTo(body); err != nil {
-			return err
-		}
-		lsn += page.LSN(len(body) - before)
+	content, lsn, err := metaOnlyLog(start, txn, meta)
+	if err != nil {
+		return err
 	}
 
 	if err := l.file.Close(); err != nil {
 		return err
 	}
-	replaceErr := pager.ReplaceLogFile(l.path, append(encodeHeader(start), body...))
+	replaceErr := pager.ReplaceLogFile(l.path, content)
 	file, err := pager.OpenLogFile(l.path)
 	if err != nil {
 		return errors.Join(replaceErr, err)

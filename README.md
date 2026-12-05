@@ -91,6 +91,51 @@ v, ok, err := c.Get([]byte("user:1"))
 err = c.Begin(); /* ... */ err = c.Commit()   // a transaction on this connection
 ```
 
+### As a replicated cluster
+
+Several servers keep the same data with Raft
+([hashicorp/raft](https://github.com/hashicorp/raft)). One node is the leader and takes the
+writes. A write is acknowledged once a majority of the nodes has it, and every node then applies
+it. The other nodes (followers) answer reads. If the leader fails, the others elect a new one.
+
+Three nodes on one machine, each in its own terminal:
+
+```
+basedb -dir n1 -serve 127.0.0.1:7071 -raft-id n1 -raft-addr 127.0.0.1:8071 -raft-peers n1=127.0.0.1:8071,n2=127.0.0.1:8072,n3=127.0.0.1:8073
+basedb -dir n2 -serve 127.0.0.1:7072 -raft-id n2 -raft-addr 127.0.0.1:8072 -raft-peers n1=127.0.0.1:8071,n2=127.0.0.1:8072,n3=127.0.0.1:8073
+basedb -dir n3 -serve 127.0.0.1:7073 -raft-id n3 -raft-addr 127.0.0.1:8073 -raft-peers n1=127.0.0.1:8071,n2=127.0.0.1:8072,n3=127.0.0.1:8073
+```
+
+`-serve` is the address clients connect to; `-raft-addr` is the one the nodes use to talk to
+each other. `stats` on any node shows its role and how far behind it is:
+
+```
+replication     node n2, follower, leader is n1 (raft 127.0.0.1:8071), term 2
+cluster         n1, n2, n3
+raft log        entries 9046 to 19286, commit index 19286
+snapshot        last at entry 17411
+applied here    entry 19286, 0 behind the commit index
+leader contact  12.3ms ago
+```
+
+Each node snapshots its data when its Raft log gets long, and drops the old entries. A node
+that was down longer than that gets a snapshot from the leader, then the entries after it.
+
+**Adding a node:** start it empty with `-raft-join`, then add it from a client connected to the
+leader. It receives a snapshot and the newest entries:
+
+```
+basedb -dir n4 -serve 127.0.0.1:7074 -raft-id n4 -raft-addr 127.0.0.1:8074 -raft-join
+basedb -connect 127.0.0.1:7071 addnode n4 127.0.0.1:8074
+```
+
+`removenode n4` takes a node out again, and `snapshot` makes a node snapshot now.
+
+A write sent to a follower gets `ERR READONLY`, with the leader's name. A write the cluster could
+not commit (no majority, the leader changed meanwhile) gets `ERR UNAVAILABLE`. Every node must
+start with an empty directory; the first ones use the same `-raft-peers`. Limits and design:
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), weeks 11 and 12.
+
 ### Flags
 
 | Flag | Default | Meaning |
@@ -103,6 +148,10 @@ err = c.Begin(); /* ... */ err = c.Commit()   // a transaction on this connectio
 | `-max-conns` | `1000` | server: clients served at once |
 | `-idle-timeout` | `10m` | server: disconnect silent clients (their open transaction is rolled back) |
 | `-group-commit` | `true` | share one fsync between concurrent commits |
+| `-raft-id` | | server: this node's ID in a replicated cluster |
+| `-raft-addr` | | server: this node's Raft address (host:port) |
+| `-raft-peers` | | server: every node, `id=host:port,...`, the same on every node |
+| `-raft-join` | `false` | server: start as a new, empty node and wait for `addnode` |
 
 ## Commands
 
@@ -120,6 +169,9 @@ err = c.Begin(); /* ... */ err = c.Commit()   // a transaction on this connectio
 | `stats` | tree height, page counts, buffer pool hit ratio, log size, what recovery did |
 | `verify` | check the B+ tree and the free list for consistency |
 | `checkpoint` | write all pages to the data file and truncate the log |
+| `addnode <id> <raft-addr>` | cluster, on the leader: add a node started with `-raft-join` |
+| `removenode <id>` | cluster, on the leader: remove a node |
+| `snapshot` | cluster: snapshot this node now and shorten its Raft log |
 | `help` | list the commands |
 | `exit` / `quit` / Ctrl+C | close the database cleanly and quit |
 
@@ -205,6 +257,9 @@ clients the same line shows many commits per fsync, see Performance below.)
 - **Many clients:** a server serves up to 1,000 connections at once. A client that
   disconnects or stays silent too long loses its open transaction, so it can't block
   others.
+- **Replicated (cluster mode):** a write is acknowledged only once a majority of the nodes has
+  it, so it survives the loss of any minority of nodes. Every node applies the same changes in
+  the same order, and their data files are identical page for page.
 
 ## Performance
 
@@ -287,7 +342,8 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full list.
 ## Project layout
 
 ```
-cmd/basedb/          terminal program: local, server (-serve) and client (-connect) modes
+cmd/basedb/          terminal program: local, server (-serve, optionally a cluster node) and client (-connect) modes
+internal/repl/       replication: a node of a Raft cluster (hashicorp/raft) that carries the WAL
 cmd/basedb-bench/    load generator for the performance numbers
 bench/compare/       baseDB vs Pebble, RocksDB, SQLite, WiredTiger, redb (a separate Go module)
 client/              Go client library for the server

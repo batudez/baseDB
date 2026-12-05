@@ -70,6 +70,8 @@ type Options struct {
 // DB is an open database. It is safe for concurrent use; Close must not run
 // concurrently with other calls.
 type DB struct {
+	dir string // the database directory
+
 	// mu: operations hold it shared; Checkpoint and Close hold it
 	// exclusively, so no write is in progress while they run.
 	mu     sync.RWMutex
@@ -86,6 +88,9 @@ type DB struct {
 	locks   *lockmgr.Manager // key and database locks of transactions (tx.go)
 	nextTxn atomic.Uint64
 	gc      committer // group commit (commit.go)
+
+	repl   Replicator // replicated log, nil for a standalone database (replication.go)
+	replMu sync.Mutex // one change built and applied at a time (replicate)
 
 	checkpointing atomic.Bool   // an automatic checkpoint is waiting or running (maybeCheckpoint)
 	checkpoints   atomic.Uint64 // checkpoints run since Open (tests)
@@ -121,9 +126,31 @@ func Open(dir string, opts Options) (db *DB, err error) {
 		}
 	}()
 
-	log, err := wal.OpenWithOptions(filepath.Join(dir, LogFileName), wal.Options{NoSync: opts.NoSync})
+	// A restore from a snapshot that a crash interrupted after its point of
+	// no return is finished first (snapshot.go).
+	if err := finishRestore(dir); err != nil {
+		return nil, err
+	}
+	log, pg, stats, err := openFiles(dir, opts)
 	if err != nil {
 		return nil, err
+	}
+	db = &DB{dir: dir, opts: opts, lock: lock, locks: lockmgr.New()}
+	db.attach(log, pg, stats)
+	if log.Size() >= opts.CheckpointBytes {
+		if err := db.checkpointLocked(); err != nil {
+			db.closeFiles()
+			return nil, err
+		}
+	}
+	return db, nil
+}
+
+// openFiles is steps 1–3 of Open: the log, the data file, recovery.
+func openFiles(dir string, opts Options) (*wal.Log, *pager.Pager, recovery.Stats, error) {
+	log, err := wal.OpenWithOptions(filepath.Join(dir, LogFileName), wal.Options{NoSync: opts.NoSync})
+	if err != nil {
+		return nil, nil, recovery.Stats{}, err
 	}
 	dataPath := filepath.Join(dir, DataFileName)
 	metaDamaged := false
@@ -136,34 +163,31 @@ func Open(dir string, opts Options) (db *DB, err error) {
 	}
 	if err != nil {
 		log.Close()
-		return nil, err
+		return nil, nil, recovery.Stats{}, err
 	}
-
 	stats, err := recovery.Run(pg, log, metaDamaged)
 	if err != nil {
 		pg.Abandon() // don't write a meta page we could not recover
 		log.Close()
-		return nil, err
+		return nil, nil, recovery.Stats{}, err
 	}
+	return log, pg, stats, nil
+}
 
-	pool := buffer.New(pg, opts.PoolFrames, log)
-	db = &DB{
-		opts:     opts,
-		lock:     lock,
-		pg:       pg,
-		log:      log,
-		pool:     pool,
-		tree:     btree.Open(pool, pg, log),
-		recovery: stats,
-		locks:    lockmgr.New(),
-	}
-	if log.Size() >= opts.CheckpointBytes {
-		if err := db.checkpointLocked(); err != nil {
-			db.closeFiles()
-			return nil, err
-		}
-	}
-	return db, nil
+// attach is step 4 of Open: the buffer pool and the tree on the recovered
+// files. A restore from a snapshot attaches the new files the same way.
+func (db *DB) attach(log *wal.Log, pg *pager.Pager, stats recovery.Stats) {
+	db.log, db.pg, db.recovery = log, pg, stats
+	db.pool = buffer.New(pg, db.opts.PoolFrames, log)
+	db.tree = btree.Open(db.pool, pg, log)
+}
+
+// treeNow returns the current tree. A restore from a snapshot replaces it,
+// so code that does not hold the DB lock reads it here.
+func (db *DB) treeNow() *btree.Tree {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	return db.tree
 }
 
 // RecoveryStats reports what recovery did when the DB was opened.
@@ -228,7 +252,7 @@ func (db *DB) Delete(key []byte) (bool, error) {
 // seen in part. Use Tx.Scan for a consistent, phantom-free scan. The
 // iterator must not be used after Close.
 func (db *DB) Scan(start, end []byte) Iterator {
-	return db.tree.Scan(start, end)
+	return db.treeNow().Scan(start, end)
 }
 
 // Verify checks the structure of the B+ tree and the free list (see
@@ -251,6 +275,7 @@ type Stats struct {
 	Recovery       recovery.Stats // what recovery did at Open
 	Locks          lockmgr.Stats  // since Open
 	Commits        CommitStats    // since Open: commits and the fsyncs they shared
+	Replication    [][2]string    // the replicated log's rows (nil without replication)
 }
 
 // Stats walks the tree (see btree.Tree.Stats) and gathers the counters of
@@ -270,6 +295,7 @@ func (db *DB) Stats() (Stats, error) {
 		Recovery:       db.recovery,
 		Locks:          db.locks.Stats(),
 		Commits:        db.gc.stats(),
+		Replication:    db.replicationStats(),
 	}, err
 }
 
@@ -283,7 +309,10 @@ func (db *DB) Stats() (Stats, error) {
 //     can change it: a checkpoint that ran while this one waited (another
 //     automatic one, or a manual Checkpoint) has already done the work
 func (db *DB) maybeCheckpoint() error {
-	if db.log.Size() < db.opts.CheckpointBytes {
+	db.mu.RLock()
+	size := db.log.Size()
+	db.mu.RUnlock()
+	if size < db.opts.CheckpointBytes {
 		return nil
 	}
 	if !db.checkpointing.CompareAndSwap(false, true) {

@@ -42,17 +42,19 @@ const (
 
 // Error codes of ERR responses.
 const (
-	CodeSyntax   = "SYNTAX"   // the line could not be split (bad quote/escape)
-	CodeUnknown  = "UNKNOWN"  // unknown command
-	CodeUsage    = "USAGE"    // wrong number of arguments
-	CodeTooLarge = "TOOLARGE" // key, value or transaction over its limit
-	CodeTxOpen   = "TXOPEN"   // begin while a transaction is open
-	CodeNoTx     = "NOTX"     // commit/rollback without a transaction
-	CodeDeadlock = "DEADLOCK" // deadlock victim: the transaction was rolled back
-	CodeTxFailed = "TXFAILED" // commit failed: nothing applied, transaction over
-	CodeClosed   = "CLOSED"   // the database is shutting down
-	CodeBusy     = "BUSY"     // too many connections
-	CodeInternal = "INTERNAL" // anything else
+	CodeSyntax   = "SYNTAX"      // the line could not be split (bad quote/escape)
+	CodeUnknown  = "UNKNOWN"     // unknown command
+	CodeUsage    = "USAGE"       // wrong number of arguments
+	CodeTooLarge = "TOOLARGE"    // key, value or transaction over its limit
+	CodeTxOpen   = "TXOPEN"      // begin while a transaction is open
+	CodeNoTx     = "NOTX"        // commit/rollback without a transaction
+	CodeDeadlock = "DEADLOCK"    // deadlock victim: the transaction was rolled back
+	CodeTxFailed = "TXFAILED"    // commit failed: nothing applied, transaction over
+	CodeClosed   = "CLOSED"      // the database is shutting down
+	CodeBusy     = "BUSY"        // too many connections
+	CodeReadOnly = "READONLY"    // a write on a replica that is not the leader (the message names the leader)
+	CodeUnavail  = "UNAVAILABLE" // the cluster could not commit the write (no majority, leader change)
+	CodeInternal = "INTERNAL"    // anything else
 )
 
 // MaxLine is the longest request or response line accepted. A key of 256

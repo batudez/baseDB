@@ -74,8 +74,8 @@ func (it *Iterator) fill() {
 	defer t.mu.RUnlock()
 	it.buf, it.pos = it.buf[:0], 0
 
-	if t.broken != nil {
-		it.err = t.broken
+	if err := t.brokenErr(); err != nil {
+		it.err = err
 		return
 	}
 	if t.root == page.InvalidPageID {

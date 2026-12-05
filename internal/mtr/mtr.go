@@ -30,11 +30,19 @@ type MetaStore interface {
 
 // Mtr is one mini-transaction. Every page it touches stays pinned and
 // write-latched until Commit or Abort, so no other code can see or flush a
-// half-done change, and no changed page can reach disk before its log
-// record is durable (the pages cannot be evicted while pinned).
+// half-done change. A page it changed stays latched until its log record is
+// durable, so nothing sees a change that a crash could still undo, and no
+// changed page can reach disk before its log record (the pages cannot be
+// evicted while pinned).
 //
-// An Mtr is used by one goroutine, must end with exactly one Commit or
-// Abort, and only one Mtr may run at a time (the caller serializes writers).
+// Commit is Prepare followed by Finish. Between the two the Mtr holds only
+// the pages it changed, and the caller may let other work run: readers, and
+// the next Mtr (which waits on any page it shares with this one).
+//
+// An Mtr is used by one goroutine and must end with exactly one Commit,
+// Prepare+Finish, or Abort. Only one Mtr may be before its Prepare at a time
+// (the caller serializes writers): it reads the meta, which a previous Mtr
+// updates at its Prepare.
 type Mtr struct {
 	pool *buffer.Pool
 	log  *wal.Log
@@ -45,10 +53,15 @@ type Mtr struct {
 
 	// working is the meta as this Mtr sees it: allocations and frees change
 	// FreeListHead here first, so a page freed earlier in the same Mtr can be
-	// reused by a later Create. It reaches the MetaStore after the commit.
+	// reused by a later Create. It reaches the MetaStore at Prepare.
 	working     page.Meta
 	metaChanged bool
-	done        bool
+	done        bool // Prepare (or Commit, Abort) was called
+
+	// Between Prepare and Finish.
+	pending   bool     // records appended, not yet flushed
+	commitLSN page.LSN // LSN of the COMMIT record
+	finished  bool
 }
 
 type entry struct {
@@ -150,8 +163,9 @@ func (m *Mtr) entryOf(p *page.Page) *entry {
 func (m *Mtr) MarkDirty(p *page.Page) { m.entryOf(p).dirty = true }
 
 // UpdateMeta changes the meta fields. The change is visible through Meta at
-// once, logged with the transaction, and applied to the MetaStore only once
-// the commit is durable.
+// once, logged with the transaction, and applied to the MetaStore at
+// Prepare, so that the next mini-transaction allocates from the new free
+// list even while this one is still waiting for its flush.
 func (m *Mtr) UpdateMeta(fn func(meta *page.Meta)) {
 	fn(&m.working)
 	m.metaChanged = true
@@ -168,7 +182,17 @@ func (m *Mtr) DirtyPages() []page.PageID {
 	return ids
 }
 
-// Commit logs the changes and makes them durable, in this order:
+// Commit logs the changes and makes them durable: Prepare, then Finish.
+// It returns the COMMIT record's LSN (0 if nothing changed). If it fails,
+// see Prepare and Finish for what state is left.
+func (m *Mtr) Commit() (page.LSN, error) {
+	if err := m.Prepare(); err != nil {
+		return 0, err
+	}
+	return m.Finish()
+}
+
+// Prepare does everything of a commit except waiting for the disk:
 //
 //  1. build the records: BEGIN, one PAGE record per changed page, META if the
 //     meta fields or the page count changed, COMMIT.
@@ -179,58 +203,18 @@ func (m *Mtr) DirtyPages() []page.PageID {
 //     what lets recovery rebuild a torn page once the older log is gone.
 //  2. append them to the log in one piece (they get consecutive LSNs)
 //  3. stamp every changed page with the LSN of its PAGE record (pageLSN)
-//  4. flush the log up to the COMMIT record (write + fsync): from here on
-//     the transaction survives a crash
-//  5. apply the meta change in memory
-//  6. release latches and pins; changed pages may now be written to the
-//     data file at any time, the buffer pool's WAL check always passes
-//     because their records are already durable
+//  4. apply the meta change in memory, for the next mini-transaction
+//  5. release the pages that were only read: nothing of them can be lost
 //
-// It returns the COMMIT record's LSN (0 if nothing changed). If the flush
-// fails the changes are in memory but not durable; the caller must stop
-// using the structure.
-func (m *Mtr) Commit() (page.LSN, error) {
+// The changed pages stay pinned and write-latched until Finish. If the
+// append fails, every change is undone (as by Abort) and the error returned;
+// Finish must not be called then.
+func (m *Mtr) Prepare() error {
 	m.finishOnce()
 
-	type stamp struct {
-		p   *page.Page
-		rec *wal.Record
-	}
-	var stamps []stamp
-	var recs []*wal.Record
-	extended := false
-	checkpoint := m.log.StartLSN()
-	for _, e := range m.pages {
-		if !e.dirty {
-			continue
-		}
-		after := e.frame.Page()
-		init := e.init
-		var runs []wal.Run
-		if !init {
-			if runs = wal.Diff(&e.before, after); len(runs) == 0 {
-				e.dirty = false // marked dirty, but nothing changed
-				continue
-			}
-			init = e.before.LSN() < checkpoint // first change since the checkpoint
-		}
-		if init {
-			runs = wal.Diff(&page.Page{}, after)
-		}
-		extended = extended || e.extended
-		rec := &wal.Record{Type: wal.TypePage, PageID: after.ID(), Init: init, Runs: runs}
-		recs = append(recs, rec)
-		stamps = append(stamps, stamp{after, rec})
-	}
-
-	// Growing the file changed nextPageID in the pager, so it is logged too.
-	if m.metaChanged || extended {
-		snapshot := m.working
-		snapshot.NextPageID = m.meta.Meta().NextPageID
-		recs = append(recs, &wal.Record{Type: wal.TypeMeta, Meta: snapshot})
-	}
+	recs, stamps := m.buildRecords(m.log.StartLSN(), false)
 	if len(recs) == 0 {
-		return 0, m.release(false)
+		return m.release(false) // nothing changed: Finish has nothing to wait for
 	}
 
 	txn := m.log.BeginTxn()
@@ -243,21 +227,164 @@ func (m *Mtr) Commit() (page.LSN, error) {
 	if err := m.log.Append(recs...); err != nil {
 		m.restore()
 		m.release(true)
-		return 0, err
+		return err
 	}
 
 	for _, s := range stamps {
 		s.p.SetLSN(s.rec.LSN)
 	}
-	err := m.log.FlushUntil(commit.LSN)
-	if err == nil && m.metaChanged {
+	if m.metaChanged {
 		working := m.working
 		m.meta.UpdateMeta(func(meta *page.Meta) { *meta = working }) // keeps NextPageID
 	}
+	m.pending, m.commitLSN = true, commit.LSN
+	return m.releaseClean()
+}
+
+// stamp ties a changed page to its PAGE record, whose LSN the page gets.
+type stamp struct {
+	p   *page.Page
+	rec *wal.Record
+}
+
+// buildRecords is step 1 of Prepare: one PAGE record per changed page (a
+// full image if the page is new or freed here, or if its pageLSN is below
+// fullImageBelow, else a byte diff), then a META record if the meta fields
+// or the page count changed, or always if alwaysMeta.
+func (m *Mtr) buildRecords(fullImageBelow page.LSN, alwaysMeta bool) ([]*wal.Record, []stamp) {
+	var stamps []stamp
+	var recs []*wal.Record
+	extended := false
+	for _, e := range m.pages {
+		if !e.dirty {
+			continue
+		}
+		after := e.frame.Page()
+		init := e.init
+		var runs []wal.Run
+		if !init {
+			if runs = wal.Diff(&e.before, after); len(runs) == 0 {
+				e.dirty = false // marked dirty, but nothing changed
+				continue
+			}
+			init = e.before.LSN() < fullImageBelow // first change since the checkpoint
+		}
+		if init {
+			runs = wal.Diff(&page.Page{}, after)
+		}
+		extended = extended || e.extended
+		rec := &wal.Record{Type: wal.TypePage, PageID: after.ID(), Init: init, Runs: runs}
+		recs = append(recs, rec)
+		stamps = append(stamps, stamp{after, rec})
+	}
+
+	// Growing the file changed nextPageID in the pager, so it is logged too.
+	if m.metaChanged || extended || alwaysMeta {
+		snapshot := m.working
+		snapshot.NextPageID = m.meta.Meta().NextPageID
+		recs = append(recs, &wal.Record{Type: wal.TypeMeta, Meta: snapshot})
+	}
+	return recs, stamps
+}
+
+// Change ends the Mtr like Abort, but first returns its changes as a change
+// (wal.EncodeChange) computed against replicated index base, for another
+// node, or this one, to apply with Redo and SetMeta. Nothing is logged here
+// and every page is restored: with replication, a node changes its pages
+// only by applying a committed change (week 11).
+//
+// Diffs are kept as diffs (no full images): the full image after a
+// checkpoint protects against torn pages in a node's own log, and each node
+// decides that again when it logs the change it applies.
+func (m *Mtr) Change(base uint64) ([]byte, error) {
+	m.finishOnce()
+	recs, _ := m.buildRecords(0, true)
+	change, err := wal.EncodeChange(base, recs)
+	m.restore()
+	m.release(true)
+	return change, err
+}
+
+// Redo applies one PAGE record of a change to the page it names, inside
+// this Mtr: a new page (an ID the file does not have yet) is allocated, an
+// init record starts from zeros, the runs are copied in, and the page is
+// marked changed. The Mtr's Commit then logs it in this node's log.
+//
+// The change must have been computed against this node's current state
+// (the caller checks its base): then new pages come in allocation order,
+// and the next free ID is exactly the one the record names.
+func (m *Mtr) Redo(r *wal.Record) error {
+	if r.Type != wal.TypePage {
+		return fmt.Errorf("mtr: Redo of a %v record", r.Type)
+	}
+	var p *page.Page
+	if e, ok := m.index[r.PageID]; ok {
+		p = e.frame.Page()
+	} else if next := m.meta.Meta().NextPageID; r.PageID >= next {
+		if r.PageID != next {
+			return fmt.Errorf("mtr: change creates page %d, but the next new page here is %d", r.PageID, next)
+		}
+		f, err := m.pool.NewPage()
+		if err != nil {
+			return err
+		}
+		if f.PageID() != r.PageID {
+			m.pool.DiscardNewPage(f.PageID())
+			return fmt.Errorf("mtr: change creates page %d, the pool allocated %d", r.PageID, f.PageID())
+		}
+		e := m.track(f, true)
+		e.init = true
+		p = f.Page()
+	} else {
+		var err error
+		if p, err = m.Fetch(r.PageID); err != nil {
+			return err
+		}
+	}
+	e := m.index[r.PageID]
+	if r.Init {
+		*p = page.Page{}
+		e.init = true
+	}
+	for _, run := range r.Runs {
+		copy(p.Data()[run.Off:], run.Data)
+	}
+	e.dirty = true
+	return nil
+}
+
+// SetMeta replaces the meta fields as this Mtr sees them (logged and
+// applied like UpdateMeta). NextPageID is not taken from m: the pager owns
+// it, and Redo allocates new pages one by one.
+func (m *Mtr) SetMeta(meta page.Meta) {
+	m.working = meta
+	m.metaChanged = true
+}
+
+// Finish completes a Prepare:
+//
+//  6. flush the log up to the COMMIT record (write + fsync): from here on
+//     the transaction survives a crash
+//  7. release latches and pins of the changed pages; they may now be read,
+//     and written to the data file at any time (the buffer pool's WAL check
+//     passes, their records are durable)
+//
+// It returns the COMMIT record's LSN (0 if nothing changed). If the flush
+// fails, the changes are in memory but not durable; the caller must stop
+// using the structure.
+func (m *Mtr) Finish() (page.LSN, error) {
+	if !m.done || m.finished {
+		panic("mtr: Finish without Prepare, or called twice")
+	}
+	m.finished = true
+	if !m.pending {
+		return 0, nil
+	}
+	err := m.log.FlushUntil(m.commitLSN)
 	if rerr := m.release(false); err == nil {
 		err = rerr
 	}
-	return commit.LSN, err
+	return m.commitLSN, err
 }
 
 // Abort undoes everything the Mtr did: changed pages get their
@@ -306,5 +433,24 @@ func (m *Mtr) release(abort bool) error {
 		}
 	}
 	m.pages, m.index = nil, nil
+	return firstErr
+}
+
+// releaseClean unlatches and unpins the pages this Mtr only read, keeping
+// the changed ones (in their order) for Finish.
+func (m *Mtr) releaseClean() error {
+	var firstErr error
+	kept := m.pages[:0]
+	for _, e := range m.pages {
+		if e.dirty {
+			kept = append(kept, e)
+			continue
+		}
+		e.frame.WUnlatch()
+		if err := m.pool.Unpin(e.frame.PageID(), false); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	m.pages, m.index = kept, nil
 	return firstErr
 }

@@ -3,6 +3,7 @@ package mtr
 import (
 	"path/filepath"
 	"testing"
+	"time"
 
 	"baseDB/internal/buffer"
 	"baseDB/internal/page"
@@ -47,6 +48,127 @@ func committedPage(t *testing.T, e *env, cell string) page.PageID {
 	_, err = m.Commit()
 	must(t, err)
 	return id
+}
+
+// latchedWithin reports whether page id can be read-latched within d. The
+// attempt keeps running in the background if it cannot; the returned
+// channel is closed when it succeeds (the latch is then released again).
+func latchedWithin(t *testing.T, e *env, id page.PageID, d time.Duration) (bool, <-chan struct{}) {
+	t.Helper()
+	f, err := e.pool.Fetch(id)
+	must(t, err)
+	got := make(chan struct{})
+	go func() {
+		f.RLatch()
+		f.RUnlatch()
+		e.pool.Unpin(id, false)
+		close(got)
+	}()
+	select {
+	case <-got:
+		return true, got
+	case <-time.After(d):
+		return false, got
+	}
+}
+
+// TestPrepareKeepsOnlyChangedPages: between Prepare and Finish, the pages
+// the Mtr only read are free, the changed ones stay latched until the log
+// is durable, and the meta change is already applied (for the next Mtr).
+func TestPrepareKeepsOnlyChangedPages(t *testing.T) {
+	e := newEnv(t, 8)
+	read := committedPage(t, e, "read")
+	changed := committedPage(t, e, "changed")
+
+	m := e.begin()
+	_, err := m.Fetch(read)
+	must(t, err)
+	p, err := m.Fetch(changed)
+	must(t, err)
+	must(t, p.InsertCell(1, []byte("more")))
+	m.MarkDirty(p)
+	m.UpdateMeta(func(meta *page.Meta) { meta.RootPageID = changed })
+	must(t, m.Prepare())
+
+	if got := e.pg.Meta().RootPageID; got != changed {
+		t.Fatalf("meta root after Prepare = %d, want %d (applied at Prepare)", got, changed)
+	}
+	if e.log.DurableLSN() > m.commitLSN {
+		t.Fatal("the commit is durable already at Prepare: Prepare must not flush")
+	}
+	if ok, _ := latchedWithin(t, e, read, time.Second); !ok {
+		t.Fatal("a page the Mtr only read is still latched after Prepare")
+	}
+	ok, got := latchedWithin(t, e, changed, 50*time.Millisecond)
+	if ok {
+		t.Fatal("a changed page could be read before its log record was durable")
+	}
+
+	lsn, err := m.Finish()
+	must(t, err)
+	if e.log.DurableLSN() <= lsn {
+		t.Fatal("the commit is not durable after Finish")
+	}
+	select {
+	case <-got:
+	case <-time.After(time.Second):
+		t.Fatal("the changed page is still latched after Finish")
+	}
+}
+
+// TestNextMtrAllocatesAfterPrepare: a second mini-transaction may start
+// while the first waits for its flush (btree mutate releases the tree
+// latch then). It must see the first one's allocation: if the meta were
+// applied only at Finish, it would find the page the first one took still
+// at the head of the free list, wait for that page's latch, and then get a
+// page that is no longer free.
+func TestNextMtrAllocatesAfterPrepare(t *testing.T) {
+	e := newEnv(t, 8)
+	a, b := committedPage(t, e, "a"), committedPage(t, e, "b")
+	m := e.begin()
+	for _, id := range []page.PageID{a, b} {
+		p, err := m.Fetch(id)
+		must(t, err)
+		m.Free(p)
+	}
+	_, err := m.Commit()
+	must(t, err) // free list: b, a
+
+	m1 := e.begin()
+	p1, err := m1.Create(page.TypeLeaf)
+	must(t, err)
+	took := p1.ID()
+	must(t, m1.Prepare())
+
+	type result struct {
+		id  page.PageID
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		m2 := e.begin()
+		p2, err := m2.Create(page.TypeLeaf)
+		if err != nil {
+			m2.Abort()
+			done <- result{err: err}
+			return
+		}
+		id := p2.ID()
+		_, err = m2.Commit()
+		done <- result{id, err}
+	}()
+	select {
+	case r := <-done:
+		must(t, r.err)
+		if r.id == took {
+			t.Fatalf("both mini-transactions allocated page %d", took)
+		}
+	case <-time.After(time.Second):
+		m1.Finish() // unblock the second one before failing
+		t.Fatalf("the second mini-transaction waited for page %d, which the first had already allocated", took)
+	}
+	_, err = m1.Finish()
+	must(t, err)
 }
 
 func TestCommitLogsOneGroupedTransaction(t *testing.T) {

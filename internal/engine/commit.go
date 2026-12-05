@@ -163,6 +163,9 @@ func (db *DB) finishCommit(r *commitRequest, err error, batches uint64) {
 // applyOps applies ops as one mini-transaction (one WAL transaction, one
 // fsync) under the database's shared lock (so Checkpoint/Close wait for it).
 func (db *DB) applyOps(ops []btree.Op) error {
+	if db.repl != nil {
+		return db.replicate(ops)
+	}
 	if err := db.begin(); err != nil {
 		return err
 	}

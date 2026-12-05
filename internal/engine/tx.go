@@ -149,6 +149,9 @@ func (tx *Tx) Put(key, value []byte) error {
 	if tx.done {
 		return ErrTxDone
 	}
+	if err := tx.db.writable(); err != nil {
+		return err
+	}
 	if len(key) > page.MaxKeySize {
 		return page.ErrKeyTooLarge
 	}
@@ -170,6 +173,9 @@ func (tx *Tx) Put(key, value []byte) error {
 func (tx *Tx) Delete(key []byte) (bool, error) {
 	if tx.done {
 		return false, ErrTxDone
+	}
+	if err := tx.db.writable(); err != nil {
+		return false, err
 	}
 	if err := tx.checkSize(key); err != nil {
 		return false, err
@@ -216,7 +222,7 @@ func (tx *Tx) Scan(start, end []byte) Iterator {
 		}
 	}
 	slices.SortFunc(own, func(a, b ownWrite) int { return bytes.Compare(a.key, b.key) })
-	return &txIterator{tree: tx.db.tree.Scan(start, end), own: own}
+	return &txIterator{tree: tx.db.treeNow().Scan(start, end), own: own}
 }
 
 // Writes returns how many keys the transaction has written so far.

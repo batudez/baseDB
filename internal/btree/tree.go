@@ -33,7 +33,10 @@ var ErrCorrupted = errors.New("btree: corrupted")
 type MetaStore = mtr.MetaStore
 
 // Tree is a B+ tree. It is safe for concurrent use: one RWMutex allows many
-// readers or one writer. (Fine-grained latch crabbing is out of scope.)
+// readers or one writer. The writer holds it only while it changes pages,
+// not while it waits for its log flush (see mutate); during that wait the
+// pages it changed stay latched, and readers that need one wait for it.
+// (Fine-grained latch crabbing is out of scope.)
 type Tree struct {
 	mu   sync.RWMutex
 	pool *buffer.Pool
@@ -43,7 +46,9 @@ type Tree struct {
 
 	// broken is set when a commit could not be made durable (the log flush
 	// failed). The changes are then in memory but not in the log, so every
-	// later operation fails instead of building on them.
+	// later operation fails instead of building on them. It has its own
+	// mutex: a failed flush is noticed after mu has been released.
+	bmu    sync.Mutex
 	broken error
 
 	// afterMutation, if set, is called with the dirty pages of every
@@ -61,6 +66,30 @@ func Open(pool *buffer.Pool, meta MetaStore, log *wal.Log) *Tree {
 	return &Tree{pool: pool, meta: meta, log: log, root: meta.Meta().RootPageID}
 }
 
+// brokenErr returns the error that made the tree unusable, or nil.
+func (t *Tree) brokenErr() error {
+	t.bmu.Lock()
+	defer t.bmu.Unlock()
+	return t.broken
+}
+
+// Retire makes every later operation on t fail with err: the database
+// replaced t (a restore from a snapshot), and code still holding it, such
+// as an iterator between two batches, must not read the old files.
+func (t *Tree) Retire(err error) {
+	t.bmu.Lock()
+	defer t.bmu.Unlock()
+	t.broken = err
+}
+
+func (t *Tree) setBroken(err error) {
+	t.bmu.Lock()
+	defer t.bmu.Unlock()
+	if t.broken == nil {
+		t.broken = fmt.Errorf("btree: commit not durable, tree unusable: %w", err)
+	}
+}
+
 // Get returns a copy of the value stored under key, and whether it exists.
 
 // Function take only 1 parameter key which is a byte array
@@ -72,8 +101,8 @@ func (t *Tree) Get(key []byte) ([]byte, bool, error) {
 	defer t.mu.RUnlock()
 
 	// checking if the tree is broken
-	if t.broken != nil {
-		return nil, false, t.broken
+	if err := t.brokenErr(); err != nil {
+		return nil, false, err
 	}
 
 	// checking the pageID
@@ -187,37 +216,142 @@ func (t *Tree) Apply(ops []Op) error {
 	})
 }
 
-// mutate runs fn inside a mini-transaction and commits it.
+// BuildChange runs ops like Apply but changes nothing: it returns the page
+// and meta records Apply would log, as a change computed against replicated
+// index base (wal.EncodeChange), and restores every page. With replication,
+// the leader builds a change, replicates it, and applies it only once it is
+// committed (ApplyRecords), like every other node (week 11).
+//
+// The caller must not let another write happen between BuildChange and
+// applying its change: the records are byte ranges of the pages as they
+// are now.
+func (t *Tree) BuildChange(ops []Op, base uint64) ([]byte, error) {
+	cells := make([][]byte, len(ops))
+	for i, op := range ops {
+		if op.Delete {
+			continue
+		}
+		var err error
+		if cells[i], err = page.EncodeCell(op.Key, op.Value); err != nil {
+			return nil, err
+		}
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if err := t.brokenErr(); err != nil {
+		return nil, err
+	}
+	m := &mutation{Mtr: mtr.Begin(t.pool, t.log, t.meta), root: t.root}
+	for i, op := range ops {
+		var err error
+		if op.Delete {
+			_, err = t.delete(m, op.Key)
+		} else {
+			err = t.put(m, op.Key, cells[i])
+		}
+		if err != nil {
+			m.Abort()
+			return nil, err
+		}
+	}
+	return m.Change(base)
+}
+
+// ApplyRecords applies the records of a committed change (wal.DecodeChange)
+// as one mutation, logged in this node's log like any other, and records
+// index as the last applied replicated entry in the same META record, so
+// that both become durable together. The caller has checked that the change
+// was computed against this node's current state.
+func (t *Tree) ApplyRecords(recs []wal.Record, index uint64) error {
+	return t.mutate(func(m *mutation) error {
+		meta := m.Meta()
+		var want *page.PageID
+		for i := range recs {
+			switch r := &recs[i]; r.Type {
+			case wal.TypePage:
+				if err := m.Redo(r); err != nil {
+					return err
+				}
+			case wal.TypeMeta:
+				meta = r.Meta
+				want = &r.Meta.NextPageID
+			}
+		}
+		if want != nil {
+			if got := t.meta.Meta().NextPageID; got != *want {
+				return fmt.Errorf("btree: change leaves %d pages, this node has %d", *want, got)
+			}
+		}
+		meta.LastAppliedIndex = index
+		m.SetMeta(meta)
+		if meta.RootPageID != m.root {
+			m.root, m.rootChanged = meta.RootPageID, true
+		}
+		return nil
+	})
+}
+
+// mutate runs fn inside a mini-transaction and commits it. The tree latch
+// covers the changes but not the wait for the disk:
+//
+//  1. exclusive tree latch: fn changes pages; Prepare logs them (in the log
+//     buffer), applies the meta change, releases the pages only read
+//  2. publish the new root, then release the tree latch
+//  3. Finish: flush the log (fsync), then release the changed pages
+//
+// During 3 (about a millisecond) readers run; one that needs a changed page
+// waits for its latch, so it never sees a change before it is durable. The
+// tree's shape cannot change under a reader: pages are only changed under
+// the exclusive latch, and a reader holds the shared one for its whole
+// operation. The next writer may take the latch during 3 too; it waits on
+// any page it shares with this one (the group commit leader starts the next
+// batch only after 3 anyway).
 //
 // If fn fails (an I/O error, a full pool), the mini-transaction is aborted:
 // every page it changed is restored from its before-image, nothing is
 // logged, and the tree stays usable. If the commit itself fails (the log
 // cannot be made durable), the tree is marked broken.
 func (t *Tree) mutate(fn func(m *mutation) error) error {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.broken != nil {
-		return t.broken
-	}
-
-	m := &mutation{Mtr: mtr.Begin(t.pool, t.log, t.meta), root: t.root}
-	if err := fn(m); err != nil {
-		m.Abort()
+	m, dirty, err := t.change(fn)
+	if err != nil || m == nil {
 		return err
 	}
-	dirty := m.DirtyPages()
-	if _, err := m.Commit(); err != nil {
-		t.broken = fmt.Errorf("btree: commit not durable, tree unusable: %w", err)
+	if _, err := m.Finish(); err != nil {
+		t.setBroken(err) // not under mu: the next writer may hold it, waiting for our pages
 		return err
-	}
-
-	if m.rootChanged {
-		t.root = m.root
 	}
 	if t.afterMutation != nil {
 		t.afterMutation(dirty)
 	}
 	return nil
+}
+
+// change is steps 1 and 2 of mutate, under the exclusive tree latch. It
+// returns the prepared mini-transaction (nil if fn failed and was undone)
+// and its changed pages.
+func (t *Tree) change(fn func(m *mutation) error) (*mutation, []page.PageID, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if err := t.brokenErr(); err != nil {
+		return nil, nil, err
+	}
+
+	m := &mutation{Mtr: mtr.Begin(t.pool, t.log, t.meta), root: t.root}
+	if err := fn(m); err != nil {
+		m.Abort()
+		return nil, nil, err
+	}
+	dirty := m.DirtyPages()
+	if err := m.Prepare(); err != nil {
+		t.setBroken(err)
+		return nil, nil, err
+	}
+	// Before releasing the latch: a reader that starts now must find the new
+	// root (latched until the flush, if it was created here), not the old one.
+	if m.rootChanged {
+		t.root = m.root
+	}
+	return m, dirty, nil
 }
 
 // pathStep is one internal node on the way from the root to a leaf.
