@@ -153,6 +153,24 @@ start with an empty directory; the first ones use the same `-raft-peers`. Limits
 | `-raft-peers` | | server: every node, `id=host:port,...`, the same on every node |
 | `-raft-join` | `false` | server: start as a new, empty node and wait for `addnode` |
 
+## Desktop app
+
+`gui/` holds a desktop app (Wails), with five views:
+- **Connect:** create or open a database folder, connect to a server or cluster, or
+  start a 3-node demo cluster inside the app.
+- **Data:** browse, add, edit and delete keys.
+- **Console:** the commands below, with transactions.
+- **Dashboard:** live commits/s, group commit batch size, pool hit ratio and log size,
+  with a load generator.
+- **Cluster:** node roles, terms, applied index and lag; stop a demo node to watch a
+  failover, or add a node.
+
+```
+cd gui && wails build        # gui/build/bin/baseDB.exe
+```
+
+See [gui/README.md](gui/README.md).
+
 ## Commands
 
 | Command | Does |
@@ -345,6 +363,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full list.
 cmd/basedb/          terminal program: local, server (-serve, optionally a cluster node) and client (-connect) modes
 internal/repl/       replication: a node of a Raft cluster (hashicorp/raft) that carries the WAL
 cmd/basedb-bench/    load generator for the performance numbers
+gui/                 desktop app (Wails): data browser, console, live dashboard, cluster view (a separate Go module)
 bench/compare/       baseDB vs Pebble, RocksDB, SQLite, WiredTiger, redb (a separate Go module)
 client/              Go client library for the server
 internal/server/     TCP server and the commands (Session)

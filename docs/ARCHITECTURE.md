@@ -20,7 +20,8 @@ shows up in the code.
 | 10 | Reads during commits: tree latch released before the fsync | ✔ implemented |
 | 11 | Replication, phase 1: Raft (hashicorp/raft) carries the WAL | ✔ implemented |
 | 12 | Replication, phase 2: snapshots, log truncation, catch-up, joining nodes | ✔ implemented |
-| 13+ | *(open: see §12.5)* | — |
+| 13 | Desktop app (Wails): data browser, console, live dashboard, cluster view | ✔ implemented |
+| 14+ | *(open: see §12.5)* | — |
 
 ---
 
@@ -2108,3 +2109,70 @@ Each of the three central rules was broken on purpose, and its test failed:
    and the restore. The restore itself is crash-safe (§12.2).
 4. **Membership changes one node at a time**, with no non-voter learner stage: a new node counts
    toward the majority as soon as it is added, while it is still catching up.
+
+---
+
+## Week 13 — Desktop app (Wails)
+
+A desktop app in `gui/` (separate Go module `baseDB/gui`) so the database can be used and
+watched without the terminal. It adds no new engine code: everything it shows comes from
+commands the server already answers (`scan`, `prefix`, `put`, `delete`, `stats`, `snapshot`,
+`addnode`).
+
+### 13.1 Why a desktop app, why Wails
+
+- **Local folders need local access.** Creating or opening a database folder means opening the
+  engine in-process. A web app would need a server process running first; a desktop app is one
+  program.
+- **Wails** binds Go methods directly to the frontend's JavaScript, so the backend is ordinary Go
+  that imports `engine`, `server`, `client` and `repl`. The window is the system's WebView2, so the
+  app stays small. The frontend is plain JavaScript with canvas charts: no framework, no chart
+  library.
+
+### 13.2 One code path for every mode
+
+The `backend` interface has a single method, `Exec(args...) → protocol.Response`:
+- **local:** a `server.Session` on an engine opened in-process (the same code that serves a TCP
+  connection);
+- **remote:** a `client.Client`.
+
+The window's panels (Data, Console, Dashboard) call `Exec` and never check which mode they are
+in. Output formatting therefore matches the terminal program, and the console reuses
+`server.Commands()` for `help`.
+
+### 13.3 Cluster handling
+
+- **Choosing a node.** The panels use the pinned node if there is one, otherwise the current
+  leader (found from the nodes' `stats`). After `ERR READONLY` or a broken connection, `exec`
+  looks up the leader again and retries once. A failover therefore costs the user one slow call,
+  not an error.
+- **Polling.** Each node has a second connection used only for `stats`, so a slow command on a
+  panel never delays the cluster view. All nodes are polled in parallel every second.
+- **Demo cluster.** Three `repl` nodes plus `server.Listen` run inside the app on free ports, in
+  a temporary folder that is removed on disconnect. Snapshot thresholds are set low (500 entries,
+  every 2 s), so the "log" and "snapshot" columns visibly move. Stopping a node closes its server,
+  raft and engine, as a crash would without losing fsynced data. Adding a node starts an empty
+  one and sends `addnode` to the leader.
+
+### 13.4 Concurrency in the app
+
+Wails calls bound methods from many goroutines at once.
+- `App.mu` guards the connection state.
+- `App.cmu` guards the console's session, which is long-lived and may hold an open transaction.
+- Lock order is always `mu → cmu`.
+- The load generator's writers each have their own backend and reopen it after an error, so a
+  failover does not stop the load.
+
+### 13.5 Tests
+
+`gui/app_test.go` drives the bound methods without a window, under the race detector.
+- **`TestLocalDatabase`:**
+  - create, put (including binary keys and values), browse with paging, delete;
+  - console output identical to the terminal program, including transactions;
+  - an uncommitted console write is invisible to the browser;
+  - stats, load, and Create refusing an existing database.
+- **`TestDemoClusterFailover`:**
+  - stop the leader under load, then check that a new leader is elected, writes work again
+    and the load keeps going;
+  - restart the old leader;
+  - add a fourth node and wait until it has the leader's applied index and key count.

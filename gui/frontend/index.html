@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8"/>
+    <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+    <title>baseDB</title>
+</head>
+<body>
+<div class="shell">
+    <aside class="sidebar">
+        <div class="brand">base<span>DB</span></div>
+        <nav>
+            <button data-view="connect" class="active">Connect</button>
+            <button data-view="data">Data</button>
+            <button data-view="console">Console</button>
+            <button data-view="dashboard">Dashboard</button>
+            <button data-view="cluster">Cluster</button>
+        </nav>
+        <div class="status" id="status">
+            <div class="status-dot"></div>
+            <div class="status-text">Not connected</div>
+        </div>
+    </aside>
+
+    <main>
+        <!-- Connect -->
+        <section id="view-connect" class="view active">
+            <h1>Connect</h1>
+            <p class="lead">Work on a database folder directly, connect to a running server, or start a
+                demo cluster inside the app.</p>
+            <div class="cards">
+                <div class="card">
+                    <h2>New database</h2>
+                    <p>Choose an empty folder; the database is created in it.</p>
+                    <div class="row">
+                        <input id="new-dir" placeholder="Folder" spellcheck="false">
+                        <button class="ghost" data-pick="new-dir">Browse…</button>
+                    </div>
+                    <button class="primary" id="btn-create">Create</button>
+                </div>
+                <div class="card">
+                    <h2>Open database</h2>
+                    <p>A folder that already holds a baseDB database.</p>
+                    <div class="row">
+                        <input id="open-dir" placeholder="Folder" spellcheck="false">
+                        <button class="ghost" data-pick="open-dir">Browse…</button>
+                    </div>
+                    <button class="primary" id="btn-open">Open</button>
+                </div>
+                <div class="card">
+                    <h2>Connect to a server</h2>
+                    <p>One address, or every node of a cluster separated by commas.</p>
+                    <input id="addr" placeholder="127.0.0.1:7070" spellcheck="false">
+                    <button class="primary" id="btn-connect">Connect</button>
+                </div>
+                <div class="card accent">
+                    <h2>Demo cluster</h2>
+                    <p>Three replicated nodes (Raft) running inside the app, in a temporary folder. Stop the
+                        leader in the Cluster view and watch a new one take over.</p>
+                    <button class="primary" id="btn-demo">Start demo cluster</button>
+                </div>
+            </div>
+            <div id="current" class="current hidden">
+                <div><span class="muted">Connected to</span> <strong id="current-where"></strong></div>
+                <button class="ghost danger" id="btn-disconnect">Disconnect</button>
+            </div>
+        </section>
+
+        <!-- Data -->
+        <section id="view-data" class="view">
+            <div class="head">
+                <h1>Data</h1>
+                <div class="target" id="data-target"></div>
+            </div>
+            <div class="toolbar">
+                <input id="prefix" placeholder="Key prefix (empty = all keys)" spellcheck="false">
+                <button class="ghost" id="btn-search">Search</button>
+                <div class="grow"></div>
+                <button class="primary" id="btn-add">Add key</button>
+            </div>
+            <div class="table-wrap">
+                <table class="data">
+                    <thead><tr><th>Key</th><th>Value</th><th class="num">Size</th><th></th></tr></thead>
+                    <tbody id="rows"></tbody>
+                </table>
+                <div class="empty hidden" id="rows-empty">No keys.</div>
+            </div>
+            <div class="pager">
+                <span class="muted" id="rows-count"></span>
+                <button class="ghost hidden" id="btn-more">Load more</button>
+            </div>
+        </section>
+
+        <!-- Console -->
+        <section id="view-console" class="view">
+            <div class="head">
+                <h1>Console</h1>
+                <div class="muted">The terminal program's commands. <code>help</code> lists them; ↑ ↓ history.</div>
+            </div>
+            <div class="console" id="console-out"></div>
+            <div class="console-in">
+                <span id="prompt">basedb&gt;</span>
+                <input id="console-line" spellcheck="false" autocomplete="off">
+            </div>
+        </section>
+
+        <!-- Dashboard -->
+        <section id="view-dashboard" class="view">
+            <div class="head">
+                <h1>Dashboard</h1>
+                <div class="target" id="dash-target"></div>
+            </div>
+            <div class="tiles" id="tiles"></div>
+            <div class="charts">
+                <div class="chart"><div class="chart-title">Commits per second</div><canvas id="ch-commits"></canvas></div>
+                <div class="chart"><div class="chart-title">Commits per fsync (group commit)</div><canvas id="ch-batch"></canvas></div>
+                <div class="chart"><div class="chart-title">Buffer pool hit ratio (%)</div><canvas id="ch-hits"></canvas></div>
+                <div class="chart"><div class="chart-title">Write-ahead log size (KiB)</div><canvas id="ch-log"></canvas></div>
+            </div>
+            <div class="load">
+                <div><strong>Load generator</strong> <span class="muted">writes new keys from several clients</span></div>
+                <label>Clients <input type="range" id="load-clients" min="1" max="64" value="8"> <span id="load-n">8</span></label>
+                <button class="primary" id="btn-load">Start</button>
+                <span class="muted" id="load-info"></span>
+            </div>
+            <details class="details">
+                <summary>All statistics</summary>
+                <table class="kv" id="stats-rows"></table>
+            </details>
+        </section>
+
+        <!-- Cluster -->
+        <section id="view-cluster" class="view">
+            <div class="head">
+                <h1>Cluster</h1>
+                <div class="row">
+                    <label class="muted">Panels use
+                        <select id="pin"></select>
+                    </label>
+                    <button class="ghost hidden" id="btn-addnode">Add node</button>
+                </div>
+            </div>
+            <div class="empty" id="cluster-empty">Connect to a cluster (several addresses) or start the demo cluster.</div>
+            <div class="nodes" id="nodes"></div>
+            <div class="legend muted" id="cluster-legend"></div>
+        </section>
+    </main>
+</div>
+
+<!-- Key editor -->
+<div class="modal hidden" id="editor">
+    <div class="modal-box">
+        <h2 id="editor-title">Add key</h2>
+        <label>Key <input id="ed-key" spellcheck="false"></label>
+        <label>Value <textarea id="ed-value" rows="8" spellcheck="false"></textarea></label>
+        <p class="hint">Text is stored as typed. Start with a double quote to use the terminal's escapes:
+            <code>"line 1\nline 2"</code>, <code>"\x00\xff"</code>.</p>
+        <div class="error hidden" id="ed-error"></div>
+        <div class="row end">
+            <button class="ghost" id="ed-cancel">Cancel</button>
+            <button class="primary" id="ed-save">Save</button>
+        </div>
+    </div>
+</div>
+
+<div class="toast hidden" id="toast"></div>
+<script src="./src/main.js" type="module"></script>
+</body>
+</html>
